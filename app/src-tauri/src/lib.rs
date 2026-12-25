@@ -1,6 +1,9 @@
+#[cfg(target_os = "android")]
+mod android;
 mod brain;
 mod control;
 mod db;
+#[cfg(desktop)]
 mod detect;
 mod import;
 mod llm;
@@ -20,6 +23,17 @@ use serde::Serialize;
 use state::{AppState, Settings};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, State};
+
+pub(crate) fn http_client() -> reqwest::Client {
+    #[cfg(target_os = "android")]
+    {
+        android::http_client()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        reqwest::Client::new()
+    }
+}
 
 type CmdResult<T> = Result<T, String>;
 
@@ -111,9 +125,16 @@ fn save_to_downloads(app: AppHandle, name: String, contents: String) -> CmdResul
     if !export_name_ok(&name) {
         return Err("geçersiz dosya adı".into());
     }
-    let path = app.path().download_dir().map_err(err)?.join(name);
-    std::fs::write(&path, contents).map_err(err)?;
-    Ok(path.display().to_string())
+    #[cfg(target_os = "android")]
+    {
+        android::save_to_downloads(&app, &name, &contents).map_err(anyerr)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let path = app.path().download_dir().map_err(err)?.join(name);
+        std::fs::write(&path, contents).map_err(err)?;
+        Ok(path.display().to_string())
+    }
 }
 
 /// The command that adds Katip's MCP server to Claude Code.
@@ -132,10 +153,21 @@ fn list_microphones() -> CmdResult<Vec<recorder::Device>> {
     recorder::list_microphones().map_err(anyerr)
 }
 
-// async: creating the pill window from a sync command deadlocks WebView2 on Windows.
+// async: creating the pill window from a sync command deadlocks WebView2 on Windows,
+// and on Android requesting microphone permission blocks until the user responds.
 #[tauri::command]
 async fn start_recording(app: AppHandle, source: String) -> CmdResult<String> {
-    control::start(&app, &source).map_err(anyerr)
+    #[cfg(target_os = "android")]
+    {
+        tauri::async_runtime::spawn_blocking(move || control::start(&app, &source))
+            .await
+            .map_err(err)?
+            .map_err(anyerr)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        control::start(&app, &source).map_err(anyerr)
+    }
 }
 
 #[tauri::command]
@@ -486,6 +518,91 @@ async fn import_audio(app: AppHandle, request: tauri::ipc::Request<'_>) -> CmdRe
     import_from(&app, Box::new(std::io::Cursor::new(bytes.clone())), header("x-ext").to_lowercase(), ended_at).await
 }
 
+fn upload_id_ok(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+#[test]
+fn upload_ids() {
+    assert!(upload_id_ok("550e8400-e29b-41d4-a716-446655440000"));
+    assert!(upload_id_ok("up_12345"));
+    for bad in ["", "../x", "a/b", "a\\b", "a b", "x.part"] {
+        assert!(!upload_id_ok(bad), "{bad}");
+    }
+}
+
+fn chunk_bytes(body: &tauri::ipc::InvokeBody) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let tauri::ipc::InvokeBody::Json(v) = body else { return None };
+    base64::engine::general_purpose::STANDARD.decode(v.get("data")?.as_str()?).ok()
+}
+
+#[test]
+fn chunk_is_base64_in_json() {
+    let body = |v| tauri::ipc::InvokeBody::Json(v);
+    assert_eq!(chunk_bytes(&body(serde_json::json!({ "data": "AAH/" }))), Some(vec![0, 1, 255]));
+    assert_eq!(chunk_bytes(&body(serde_json::json!({ "data": "" }))), Some(vec![]));
+    assert_eq!(chunk_bytes(&body(serde_json::json!({ "data": "?" }))), None);
+    assert_eq!(chunk_bytes(&body(serde_json::json!([0, 1]))), None);
+}
+
+/// Chunked upload used on Android so large audio files do not sit in WebView memory all at once.
+/// Each call carries up to 1 MB as base64 in `data` (Android's WebView cannot send a raw body);
+/// `x-done: 1` decodes the assembled file from disk.
+#[tauri::command]
+async fn import_audio_chunk(app: AppHandle, request: tauri::ipc::Request<'_>) -> CmdResult<Option<String>> {
+    use std::io::Write;
+    let header = |k: &str| request.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let upload_id = header("x-upload-id");
+    if !upload_id_ok(&upload_id) {
+        return Err("geçersiz yükleme kimliği".into());
+    }
+    let state = app.state::<AppState>();
+    let dir = state.data_dir.join("imports");
+    let part = dir.join(format!("{upload_id}.part"));
+
+    if header("x-abort") == "1" {
+        let _ = std::fs::remove_file(&part);
+        return Ok(None);
+    }
+
+    let bytes = chunk_bytes(request.body()).ok_or("dosya parçası gelmedi")?;
+    let index: u64 = header("x-index").parse().map_err(|_| "geçersiz parça sırası")?;
+    let done = header("x-done") == "1";
+
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = if index == 0 {
+            std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&part)?
+        } else {
+            std::fs::OpenOptions::new().append(true).open(&part)?
+        };
+        f.write_all(&bytes)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&part);
+        return Err(err(e));
+    }
+
+    if !done {
+        return Ok(None);
+    }
+
+    let ext = header("x-ext").to_lowercase();
+    let ended_at = header("x-ended-at").parse::<i64>().ok();
+    let file = match std::fs::File::open(&part) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("dosya açılamadı: {e}"));
+        }
+    };
+    let res = import_from(&app, Box::new(file), ext, ended_at).await;
+    let _ = std::fs::remove_file(&part);
+    res.map(Some)
+}
+
 /// The same for a file dropped on the window: read from disk as it decodes, not held in memory.
 #[tauri::command]
 async fn import_audio_path(app: AppHandle, path: String) -> CmdResult<String> {
@@ -573,7 +690,15 @@ fn set_taskbar_icon(window: &tauri::WebviewWindow) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init());
+
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(android::init());
+
+    #[cfg(desktop)]
+    let builder = builder
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
@@ -583,13 +708,29 @@ pub fn run() {
                 })
                 .build(),
         )
-        .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .on_window_event(|window, event| {
+            // Closing the main window while recording hides it; the recording keeps going in the tray.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let recording = window.state::<AppState>().recording.lock().unwrap().is_some();
+                if window.label() == "main" && recording {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        });
+
+    builder
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
+            // Clean up any partial chunked imports left behind by an earlier crash.
+            if let Ok(entries) = std::fs::read_dir(data_dir.join("imports")) {
+                for entry in entries.flatten() {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
             // The app was called Tutanak before; carry its database over once.
             if !data_dir.join("katip.db").exists() && data_dir.join("tutanak.db").exists() {
                 for ext in ["db", "db-wal", "db-shm"] {
@@ -609,14 +750,15 @@ pub fn run() {
             });
             pipeline::resume(app.handle())?;
             tauri::async_runtime::spawn(pipeline::move_library(app.handle().clone()));
-            control::setup_tray(app.handle())?;
-            #[cfg(windows)]
-            if let Some(w) = app.get_webview_window("main") {
-                set_taskbar_icon(&w);
-            }
-            detect::spawn(app.handle().clone());
             remind::spawn(app.handle().clone());
+            #[cfg(desktop)]
             {
+                control::setup_tray(app.handle())?;
+                #[cfg(windows)]
+                if let Some(w) = app.get_webview_window("main") {
+                    set_taskbar_icon(&w);
+                }
+                detect::spawn(app.handle().clone());
                 use tauri_plugin_global_shortcut::GlobalShortcutExt;
                 // Another app may own the combo; the app must still start.
                 if let Err(e) = app.global_shortcut().register(control::SHORTCUT) {
@@ -624,16 +766,6 @@ pub fn run() {
                 }
             }
             Ok(())
-        })
-        .on_window_event(|window, event| {
-            // Closing the main window while recording hides it; the recording keeps going in the tray.
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let recording = window.state::<AppState>().recording.lock().unwrap().is_some();
-                if window.label() == "main" && recording {
-                    api.prevent_close();
-                    let _ = window.hide();
-                }
-            }
         })
         .invoke_handler(tauri::generate_handler![
             setup_status,
@@ -686,11 +818,19 @@ pub fn run() {
             list_chats,
             get_chat,
             import_audio,
+            import_audio_chunk,
             import_audio_path,
             set_segment_speaker,
             set_task_assignee,
             delete_meeting,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|_app, _event| {
+            #[cfg(target_os = "android")]
+            if let tauri::RunEvent::Exit = _event {
+                control::finish_on_exit(_app);
+                android::exit_now();
+            }
+        });
 }

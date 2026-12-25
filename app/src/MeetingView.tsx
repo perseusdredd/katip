@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { audioUrl, getAccount, isTauri, listen } from "@/bridge";
+import { audioUrl, getAccount, isAndroid, isDesktop, isTauri, listen } from "@/bridge";
 import { AnimatePresence, motion } from "framer-motion";
 import { Article, ChatsCircle, CheckSquare, NotePencil, Sparkle } from "@phosphor-icons/react";
 import {
@@ -156,7 +156,7 @@ export function MeetingView(props: {
         <Speakers speakers={m.speakers} segments={segments} onNamed={() => run(async () => {})} />
         <Tags tags={m.tags} onAdd={(name) => run(() => api.tagMeeting(id, name))} onRemove={(tagId) => run(() => api.untagMeeting(id, tagId))} />
         <div className="flex flex-wrap items-center gap-2">
-          {m.status === "ready" && isTauri && !getAccount() &&
+          {m.status === "ready" && isDesktop && !getAccount() &&
             (m.brain_source ? (
               <Badge variant="secondary" className="gap-1.5" title={m.brain_source}>
                 <BrainIcon className="size-3" /> Beyinde
@@ -168,7 +168,7 @@ export function MeetingView(props: {
             ))}
           {m.status === "ready" && <FindReplace onRun={(f, r, v) => run(() => api.replaceInMeeting(id, f, r, v))} />}
           {m.status === "ready" && <ExportButton m={m} segments={segments} />}
-          {m.status === "ready" && <PrintButton m={m} />}
+          {m.status === "ready" && !isAndroid && <PrintButton m={m} />}
           {m.status === "ready" && (
             <Button
               size="sm"
@@ -229,7 +229,7 @@ export function MeetingView(props: {
                 ))}
                 {m.status === "failed" && (
                   <div className="flex w-full items-center justify-between gap-3 border-t pt-2">
-                    <p className="text-sm text-destructive">{m.error}</p>
+                    <p className="min-w-0 text-sm wrap-anywhere text-destructive">{m.error}</p>
                     <Button size="sm" onClick={() => run(() => api.rerun(id))}>
                       Tekrar dene
                     </Button>
@@ -520,6 +520,7 @@ function Transcript(props: {
       ctx.createMediaElementSource(a).connect(mono).connect(ctx.destination);
       mixed.current = { el: a, ctx };
     }
+    mixed.current?.ctx.resume().catch(() => {});
     a.play().catch(() => {});
   };
   const seek = (ms: number) => {
